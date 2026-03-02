@@ -1,0 +1,115 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web-with-log-shipper
+  namespace: sidecar-demo
+  labels:
+    app: web-with-log-shipper
+    role: demo
+  annotations:
+    description: "Demonstrates the sidecar pattern with a shared emptyDir volume"
+spec:
+  # ─────────────────────────────────────────────────────────────
+  # VOLUMES
+  # emptyDir is created fresh when the Pod starts and deleted when
+  # it terminates. Both containers mount it → they share the space.
+  # ─────────────────────────────────────────────────────────────
+  volumes:
+    - name: shared-logs          # <── the key: one volume, two containers
+      emptyDir: {}
+
+    - name: nginx-config
+      configMap:
+        name: nginx-config
+        items:
+          - key: nginx.conf
+            path: nginx.conf
+          - key: index.html
+            path: index.html
+
+    - name: log-shipper-script
+      configMap:
+        name: log-shipper-config
+        defaultMode: 0755        # make the shell script executable
+
+  # ─────────────────────────────────────────────────────────────
+  # INIT CONTAINER
+  # Runs once before main containers start.
+  # Here it pre-creates the log directory so nginx finds it ready.
+  # ─────────────────────────────────────────────────────────────
+  initContainers:
+    - name: init-log-dir
+      image: busybox:1.36
+      command: ["sh", "-c", "mkdir -p /var/log/nginx && echo '[init] Log directory ready'"]
+      volumeMounts:
+        - name: shared-logs
+          mountPath: /var/log/nginx
+
+  # ─────────────────────────────────────────────────────────────
+  # MAIN CONTAINERS
+  # ─────────────────────────────────────────────────────────────
+  containers:
+
+    # ── Container 1: Web Server ──────────────────────────────────
+    - name: web-server
+      image: nginx:1.25-alpine
+      ports:
+        - containerPort: 80
+          name: http
+      volumeMounts:
+        - name: shared-logs          # writes access.log here ↓
+          mountPath: /var/log/nginx
+        - name: nginx-config
+          mountPath: /etc/nginx/nginx.conf
+          subPath: nginx.conf
+        - name: nginx-config
+          mountPath: /usr/share/nginx/html/index.html
+          subPath: index.html
+      resources:
+        requests:
+          cpu: "50m"
+          memory: "64Mi"
+        limits:
+          cpu: "200m"
+          memory: "128Mi"
+      livenessProbe:
+        httpGet:
+          path: /health
+          port: 80
+        initialDelaySeconds: 5
+        periodSeconds: 10
+      readinessProbe:
+        httpGet:
+          path: /health
+          port: 80
+        initialDelaySeconds: 3
+        periodSeconds: 5
+
+    # ── Container 2: Log Shipper Sidecar ────────────────────────
+    # The sidecar's ONLY job is to read from the shared volume
+    # and ship logs to a backend (stdout here; Loki/ES in prod).
+    - name: log-shipper
+      image: busybox:1.36
+      command: ["/scripts/ship-logs.sh"]
+      env:
+        - name: LOG_DESTINATION
+          value: "stdout"           # swap for "loki", "elasticsearch", etc.
+      volumeMounts:
+        - name: shared-logs          # reads access.log from here ↑
+          mountPath: /var/log/nginx
+          readOnly: true             # sidecar only reads – defence in depth
+        - name: log-shipper-script
+          mountPath: /scripts
+      resources:
+        requests:
+          cpu: "10m"
+          memory: "16Mi"
+        limits:
+          cpu: "50m"
+          memory: "32Mi"
+
+  # ─────────────────────────────────────────────────────────────
+  # POD-LEVEL SETTINGS
+  # ─────────────────────────────────────────────────────────────
+  restartPolicy: Always
+  terminationGracePeriodSeconds: 30

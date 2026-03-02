@@ -1,0 +1,80 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nginx-config
+  namespace: sidecar-demo
+data:
+  # Custom nginx config that writes access logs to shared volume
+  nginx.conf: |
+    events {}
+    http {
+      log_format detailed '$remote_addr - $remote_user [$time_local] '
+                          '"$request" $status $body_bytes_sent '
+                          '"$http_referer" "$http_user_agent"';
+
+      access_log /var/log/nginx/access.log detailed;
+      error_log  /var/log/nginx/error.log warn;
+
+      server {
+        listen 80;
+        server_name localhost;
+
+        location / {
+          root   /usr/share/nginx/html;
+          index  index.html;
+        }
+
+        location /health {
+          return 200 "healthy\n";
+          add_header Content-Type text/plain;
+        }
+      }
+    }
+
+  # Custom HTML page so we can see requests hitting the server
+  index.html: |
+    <!DOCTYPE html>
+    <html>
+    <head><title>Sidecar Demo</title></head>
+    <body>
+      <h1>🚀 Multi-Container Pod Demo</h1>
+      <p>This nginx web server runs alongside a log-shipper sidecar.</p>
+      <p>Both containers share a <strong>/var/log/nginx</strong> volume.</p>
+      <ul>
+        <li>Web server writes access logs → shared volume</li>
+        <li>Sidecar reads logs ← shared volume → ships them</li>
+      </ul>
+    </body>
+    </html>
+
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: log-shipper-config
+  namespace: sidecar-demo
+data:
+  # Simulated log shipper script (tails logs and "ships" them to stdout)
+  # In production this would be Fluentd/Filebeat config pointing to a real backend
+  ship-logs.sh: |
+    #!/bin/sh
+    LOG_FILE="/var/log/nginx/access.log"
+    DEST="${LOG_DESTINATION:-stdout}"   # override via env var for real backends
+
+    echo "[log-shipper] Starting. Watching: $LOG_FILE"
+    echo "[log-shipper] Destination: $DEST"
+
+    # Wait for the log file to appear (nginx might not start instantly)
+    until [ -f "$LOG_FILE" ]; do
+      echo "[log-shipper] Waiting for $LOG_FILE ..."
+      sleep 2
+    done
+
+    echo "[log-shipper] Log file found. Tailing..."
+
+    # tail -F follows the file even if it's rotated
+    tail -F "$LOG_FILE" | while read -r line; do
+      TIMESTAMP=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+      # In real life: curl/send to Elasticsearch, Loki, Splunk, S3, etc.
+      echo "[log-shipper] [$TIMESTAMP] SHIPPED → $line"
+    done
